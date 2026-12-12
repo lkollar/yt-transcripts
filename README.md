@@ -1,16 +1,16 @@
 # yt-transcripts
 
-Turn YouTube videos into readable HTML reports. Subtitles are fetched with
-[yt-dlp](https://github.com/yt-dlp/yt-dlp) and summarised by the
-[Claude Code](https://docs.anthropic.com/en/docs/claude-code) CLI into a report
-organised by idea, with action steps and linked references where the video
-supports them.
+Turn YouTube videos into readable HTML reports.
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) fetches subtitles. Codex or Claude
+Code organises the report by idea, with action steps and linked references where
+the video supports them.
 
 ## Requirements
 
 - Python 3.13+ and [uv](https://docs.astral.sh/uv/)
 - Node.js or Deno: yt-dlp needs a JS runtime to solve YouTube player challenges
-- `claude` on `PATH` and logged in (reports only)
+- For reports, install Codex CLI and sign in with ChatGPT using `codex login`.
+  Claude Code users can install and sign in to `claude` instead.
 
 ## Install
 
@@ -38,27 +38,34 @@ change the output directory. If YouTube requires sign-in, pass
 
 ```sh
 yt-report URL --open
+yt-report URL --provider claude
 ```
 
 Saves a self-contained report to `reports/<video_id>.html`, with metadata in
-`reports/<video_id>.json` and the thumbnail in `reports/<video_id>.jpg`. `claude` gets `WebSearch` and `WebFetch` to find
-reference links, so reports with many references take longer. It runs without
-your Claude settings, MCP servers or project context, since the transcript is
-untrusted input. Options: `--model`, `--lang`, `--out-dir`,
+`reports/<video_id>.json` and the thumbnail in `reports/<video_id>.jpg`.
+
+Codex defaults to `gpt-6.3-astra` with medium reasoning effort and uses your
+ChatGPT subscription. Claude uses its CLI default. Override the selected model
+with `--model`. A failed report never switches providers. Both CLIs run in a
+temporary directory with web lookups for references. Codex runs read-only with
+shell tools disabled. Other options include `--lang`, `--out-dir` and
 `--cookies-from-browser`.
 
 ## Web UI
 
 ```sh
 yt-report-web
+yt-report-web --provider codex --provider claude
 ```
 
 Submit URLs and browse past reports at `http://127.0.0.1:8765`. Reports are
-generated one at a time; failed jobs stay listed until the server restarts.
-Options: `--host`, `--port`, `--model`, `--out-dir`, `--cookies-from-browser`.
+generated one at a time; failed jobs stay listed until the server restarts. By
+default only Codex is enabled. Repeat `--provider` to offer a choice per report.
+The first provider is the default and the only one affected by `--model`. Other
+options include `--host`, `--port`, `--out-dir` and `--cookies-from-browser`.
 
 There is no authentication. Anyone who can reach the UI can start reports, which
-run on your Claude account, and publish reports publicly. Keep the default
+use your enabled accounts, and publish reports publicly. Keep the default
 `127.0.0.1` host and put it behind a private network or an authenticating
 reverse proxy, for example
 `tailscale serve --bg --https 8443 http://127.0.0.1:8765`.
@@ -77,19 +84,20 @@ With `--kindle-to` and `--kindle-from`, each report gets a Send to Kindle
 button, which emails it as an EPUB to your
 [Send to Kindle address](https://www.amazon.com/sendtokindle/email). Add the
 sender to the account's approved e-mail list first. Mail goes through an SMTP
-relay that accepts it without authentication, `localhost:25` by default, such
-as a local MTA forwarding to your mail provider (`--smtp-host`, `--smtp-port`).
-The video's thumbnail, saved next to each report, becomes the book's cover.
+relay that accepts it without authentication, `localhost:25` by default, such as
+a local MTA forwarding to your mail provider (`--smtp-host`, `--smtp-port`). The
+video's thumbnail, saved next to each report, becomes the book's cover.
 
 ## NixOS
 
 `flake.nix` exports a package and a NixOS module which runs the web UI as a user
-service, using that user's Claude login:
+service with the selected user's CLI logins. To offer both providers, use
 
 ```nix
 services.yt-transcripts = {
   enable = true;
   user = "alice";
+  providers = [ "codex" "claude" ];
 };
 ```
 

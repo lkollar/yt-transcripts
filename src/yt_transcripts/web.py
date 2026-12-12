@@ -2,6 +2,7 @@
 
 Usage:
     yt-report-web [--host 127.0.0.1] [--port 8765] [--out-dir reports] [--model MODEL]
+                  [--provider codex] [--provider claude]
                   [--kindle-to ADDRESS --kindle-from ADDRESS]
 
 There is no authentication. Keep the default host and put the UI behind a
@@ -20,7 +21,7 @@ from urllib.parse import urlparse
 from . import Error
 from .kindle import send
 from .publish import publish
-from .report import make_report
+from .report import PROVIDERS, make_report
 
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 
@@ -38,7 +39,8 @@ PAGE = Path(__file__).with_name("index.html").read_bytes()
 class Worker:
     """Generates reports one at a time on a background thread."""
 
-    def __init__(self, out_dir, model, cookies_from_browser):
+    def __init__(self, out_dir, model, cookies_from_browser, providers=("codex",)):
+        self.providers = providers
         self.out_dir = out_dir
         self.model = model
         self.cookies_from_browser = cookies_from_browser
@@ -47,8 +49,8 @@ class Worker:
         self.queue = queue.Queue()
         threading.Thread(target=self.run, daemon=True).start()
 
-    def submit(self, url):
-        job = {"id": next(self.ids), "url": url, "status": "queued", "error": None}
+    def submit(self, url, provider):
+        job = {"id": next(self.ids), "url": url, "provider": provider, "status": "queued", "error": None}
         self.jobs[job["id"]] = job
         self.queue.put(job)
 
@@ -58,7 +60,8 @@ class Worker:
             try:
                 make_report(
                     job["url"], self.out_dir,
-                    cookies_from_browser=self.cookies_from_browser, model=self.model,
+                    cookies_from_browser=self.cookies_from_browser, provider=job["provider"],
+                    model=self.model if job["provider"] == self.providers[0] else None,
                     status=lambda s: job.update(status=s),
                 )
                 del self.jobs[job["id"]]
@@ -72,7 +75,7 @@ class Worker:
             if "published" in r:
                 r["published"] = r["published"]["url"]
         reports.sort(key=lambda r: r["created"], reverse=True)
-        return {"jobs": list(self.jobs.values()), "reports": reports}
+        return {"jobs": list(self.jobs.values()), "reports": reports, "providers": self.providers}
 
 
 def is_youtube_url(url):
@@ -126,8 +129,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.respond_json(404, {"error": "not found"})
 
-    def read_field(self, name):
-        """Return a string field of the JSON body, or None after an error response."""
+    def read_body(self, name):
+        """Require a string field and return the body, or None after an error response."""
         # Requiring JSON makes browsers preflight cross-site requests, which we
         # don't answer, so other sites can't act through a visitor's browser.
         if self.headers.get("Content-Type") != "application/json":
@@ -135,23 +138,29 @@ class Handler(BaseHTTPRequestHandler):
             return None
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-            return body[name].strip()
+            body[name] = body[name].strip()
+            return body
         except (ValueError, KeyError, TypeError, AttributeError):
             self.respond_json(400, {"error": "invalid request"})
             return None
 
     def submit(self):
-        if (url := self.read_field("url")) is None:
+        if (body := self.read_body("url")) is None:
             return
+        url = body["url"]
+        provider = body.get("provider", self.worker.providers[0])
+        if provider not in self.worker.providers:
+            return self.respond_json(400, {"error": "invalid provider"})
         if not is_youtube_url(url):
             return self.respond_json(400, {"error": "not a YouTube URL"})
-        self.worker.submit(url)
+        self.worker.submit(url, provider)
         self.respond_json(202, {})
 
     def read_report(self):
         """Return the path of the report named by the JSON body's id, or None after an error response."""
-        if (report_id := self.read_field("id")) is None:
-            return None
+        if (body := self.read_body("id")) is None:
+            return
+        report_id = body["id"]
         report = Path(self.worker.out_dir) / f"{report_id}.html"
         if not re.fullmatch(r"[\w-]+", report_id) or not report.is_file():
             self.respond_json(404, {"error": "not found"})
@@ -184,7 +193,9 @@ def main():
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--out-dir", default="reports")
-    p.add_argument("--model", help="model passed to claude (default: the CLI's default)")
+    p.add_argument("--provider", choices=PROVIDERS, action="append",
+                   help="enabled provider, repeat to offer a choice (first is default; otherwise codex)")
+    p.add_argument("--model", help="model override for the default provider only")
     p.add_argument("--cookies-from-browser", metavar="BROWSER", help="load cookies from a browser supported by yt-dlp")
     p.add_argument("--kindle-to", metavar="ADDRESS", help="Send to Kindle email address; enables sending reports as EPUB")
     p.add_argument("--kindle-from", metavar="ADDRESS", help="sender, which must be on the Kindle account's approved list")
@@ -195,7 +206,7 @@ def main():
         p.error("--kindle-to and --kindle-from go together")
 
     Path(a.out_dir).mkdir(parents=True, exist_ok=True)
-    Handler.worker = Worker(a.out_dir, a.model, a.cookies_from_browser)
+    Handler.worker = Worker(a.out_dir, a.model, a.cookies_from_browser, a.provider or ["codex"])
     if a.kindle_to:
         Handler.kindle = {"to": a.kindle_to, "sender": a.kindle_from, "host": a.smtp_host, "port": a.smtp_port}
     print(f"Listening on http://{a.host}:{a.port}")

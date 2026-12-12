@@ -7,6 +7,8 @@
 let
   cfg = config.services.yt-transcripts;
   port = toString cfg.port;
+  codex = builtins.elem "codex" cfg.providers;
+  claude = builtins.elem "claude" cfg.providers;
   # systemd expands % specifiers and $ variables even inside quotes
   arg = s: lib.escapeShellArg (lib.replaceStrings [ "%" "$" ] [ "%%" "$$" ] s);
 in
@@ -15,11 +17,25 @@ in
     enable = lib.mkEnableOption "YouTube report web UI";
     user = lib.mkOption {
       type = lib.types.str;
-      description = "User owning the Claude login.";
+      description = "User owning the selected CLI logins.";
     };
     package = lib.mkOption {
       type = lib.types.package;
       default = pkgs.callPackage ../default.nix { };
+    };
+    providers = lib.mkOption {
+      type = lib.types.nonEmptyListOf (
+        lib.types.enum [
+          "codex"
+          "claude"
+        ]
+      );
+      default = [ "codex" ];
+      description = "Report providers offered in the UI. The first is the default.";
+    };
+    codexPackage = lib.mkOption {
+      type = lib.types.package;
+      default = pkgs.codex;
     };
     claudePackage = lib.mkOption {
       type = lib.types.package;
@@ -28,7 +44,7 @@ in
     model = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Model passed to claude; null uses the CLI's default.";
+      description = "Model override for the first provider only.";
     };
     port = lib.mkOption {
       type = lib.types.port;
@@ -74,10 +90,11 @@ in
       wantedBy = [ "default.target" ];
       unitConfig.ConditionUser = cfg.user;
       path = [
-        cfg.claudePackage
         # yt-dlp needs a JS runtime to solve YouTube player challenges.
         pkgs.nodejs
-      ];
+      ]
+      ++ lib.optional codex cfg.codexPackage
+      ++ lib.optional claude cfg.claudePackage;
       environment.PYTHONUNBUFFERED = "1";
       serviceConfig = {
         Type = "simple";
@@ -87,6 +104,7 @@ in
             "--port ${port}"
             "--out-dir %S/yt-transcripts/reports"
           ]
+          ++ map (provider: "--provider ${provider}") cfg.providers
           ++ lib.optional (cfg.model != null) "--model ${arg cfg.model}"
           ++ lib.optionals (cfg.kindle.to != null) [
             "--kindle-to ${arg cfg.kindle.to}"
@@ -107,9 +125,12 @@ in
         ProtectSystem = "strict";
         ProtectHome = "read-only";
         ReadWritePaths = [
+          "-%h/.cache"
+        ]
+        ++ lib.optional codex "-%h/.codex"
+        ++ lib.optionals claude [
           "-%h/.claude"
           "-%h/.claude.json"
-          "-%h/.cache"
         ];
         RestrictAddressFamilies = [
           "AF_UNIX"

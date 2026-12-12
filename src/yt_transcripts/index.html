@@ -11,8 +11,9 @@
 body { margin: 0 auto; max-width: 720px; padding: 2rem 1rem 4rem; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
 h1 { font-size: 1.5rem; margin: 0 0 1rem; }
 h2 { font-size: .8rem; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 2rem 0 .5rem; }
-form { display: flex; gap: .5rem; }
-input { flex: 1; min-width: 0; padding: .6rem .75rem; font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+form { display: flex; gap: .5rem; flex-wrap: wrap; }
+input { flex: 1 1 15rem; min-width: 0; }
+input, select { padding: .6rem .75rem; font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
 button { padding: .6rem 1rem; font: inherit; font-weight: 600; color: #fff; background: #2f5fd0; border: 0; border-radius: 8px; cursor: pointer; }
 ul { list-style: none; margin: 0; padding: 0; }
 li { padding: .75rem 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
@@ -28,6 +29,7 @@ a:hover { text-decoration: underline; }
 <h1>Video reports</h1>
 <form id="form">
   <input id="url" type="url" required autofocus placeholder="YouTube URL" aria-label="YouTube URL">
+  <select id="provider" aria-label="Report provider" hidden></select>
   <button>Generate</button>
 </form>
 <p id="form-error" class="error" role="alert"></p>
@@ -47,10 +49,17 @@ const duration = s => {
   return h ? `${h}h ${m}m` : `${m}m`;
 };
 
+const providerName = id => ({codex: "Codex", claude: "Claude"})[id];
+
 function render(state) {
+  const select = $("provider");
+  if (!select.options.length) {
+    for (const id of state.providers) select.add(new Option(providerName(id), id));
+    select.hidden = state.providers.length < 2;
+  }
   const jobs = state.jobs.map(j => {
     const li = el("li");
-    li.append(el("div", null, j.url));
+    li.append(el("div", null, providerName(j.provider) + " · " + j.url));
     li.append(j.error ? el("div", "error", j.error) : el("div", "meta", j.status + "\u2026"));
     return li;
   });
@@ -60,7 +69,7 @@ function render(state) {
   const reports = state.reports.map(r => {
     const li = el("li"), a = el("a", null, r.title || r.id);
     a.href = `reports/${r.id}.html`;
-    li.append(a, el("div", "meta", [r.channel, duration(r.duration), new Date(r.created * 1000).toLocaleDateString()].filter(Boolean).join(" \u00b7 ")));
+    li.append(a, el("div", "meta", [r.channel, duration(r.duration), providerName(r.provider), new Date(r.created * 1000).toLocaleDateString()].filter(Boolean).join(" \u00b7 ")));
     li.append(publishControls(r));
     if (state.kindle) li.append(kindleControls(r));
     return li;
@@ -135,7 +144,7 @@ $("form").addEventListener("submit", async e => {
   const res = await fetch("api/jobs", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({url: $("url").value}),
+    body: JSON.stringify({url: $("url").value, provider: $("provider").value || undefined}),
   });
   if (res.ok) { $("url").value = ""; poll(); }
   else $("form-error").textContent = (await res.json()).error;

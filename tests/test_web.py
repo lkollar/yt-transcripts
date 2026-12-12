@@ -1,4 +1,5 @@
 import json
+import queue
 import threading
 import urllib.error
 import urllib.request
@@ -107,3 +108,19 @@ def test_publish_module_updates_existing_page(tmp_path, monkeypatch):
     monkeypatch.setattr(publish_module.urllib.request, "urlopen", fake_urlopen)
     assert publish_module.publish(path) == "u"
     assert seen == [("PUT", publish_module.API + "/s", "Bearer k")]
+
+
+def test_jobs_use_only_enabled_providers(server, monkeypatch):
+    base, _ = server
+    url = "https://youtu.be/abc"
+    jobs = queue.Queue()
+    monkeypatch.setattr(web, "make_report", lambda *args, **kw: jobs.put((kw["provider"], kw["model"])))
+    assert request(base + "/api/state")[1]["providers"] == ["codex"]
+    assert request(base + "/api/jobs", {"url": url, "provider": "claude"})[0] == 400
+    worker = web.Handler.worker
+    worker.providers = ["codex", "claude"]
+    worker.model = "astra"
+    assert request(base + "/api/jobs", {"url": url})[0] == 202
+    assert request(base + "/api/jobs", {"url": url, "provider": "claude"})[0] == 202
+    assert jobs.get(timeout=2) == ("codex", "astra")
+    assert jobs.get(timeout=2) == ("claude", None)

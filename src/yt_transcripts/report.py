@@ -1,7 +1,7 @@
-"""Turn a YouTube video into a self-contained HTML report using the claude CLI.
+"""Turn a YouTube video into a self-contained HTML report using Codex or Claude Code.
 
 Usage:
-    yt-report URL [--open] [--model MODEL] [--lang LANG] [--out-dir reports]
+    yt-report URL [--provider codex|claude] [--open] [--model MODEL] [--lang LANG] [--out-dir reports]
 
 Writes <out-dir>/<video_id>.html and <out-dir>/<video_id>.json (metadata).
 """
@@ -21,7 +21,14 @@ from pathlib import Path
 from . import Error
 from .transcript import fetch
 
-CLAUDE_TIMEOUT = 1200
+REPORT_TIMEOUT = 1200
+PROVIDERS = ("codex", "claude")
+CODEX_MODEL = "gpt-6.3-astra"
+DISABLED_FEATURES = (
+    "shell_tool", "unified_exec", "view_image", "image_generation", "browser_use",
+    "computer_use", "plugins", "remote_plugin", "apps", "memories", "hooks",
+    "multi_agent", "multi_agent_v2", "tool_suggest",
+)
 WEB_TOOLS = "WebSearch,WebFetch"
 FONTS_URL = (
     "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800"
@@ -67,7 +74,7 @@ Accuracy:
 - Everything attributed to the video must come from the transcript. Outside \
 material is allowed only in references, and must read as such, not as \
 something said in the video. Do not add opinions.
-- Find reference links with WebSearch and WebFetch. Link only to pages you \
+- Find reference links using the available web tools. Link only to pages you \
 have seen in search results or fetched, preferring primary sources such as \
 the paper, the book's publisher or the author's site. If you can't find a \
 good page, name the reference without a link. Never write a URL from memory.
@@ -126,7 +133,7 @@ def build_prompt(meta, transcript):
 def extract_html(output):
     match = re.search(r"<!doctype html.*</html>", output, re.IGNORECASE | re.DOTALL)
     if not match:
-        raise Error(f"claude did not return an HTML document: {output[:300]!r}")
+        raise Error("Model did not return an HTML document")
     return match.group(0) + "\n"
 
 
@@ -135,14 +142,27 @@ def add_stylesheet(html):
     head = f'<link rel="stylesheet" href="{escape(FONTS_URL)}">\n<style>\n{STYLESHEET.read_text(encoding="utf-8")}</style>\n'
     html, found = re.subn(r"</head>", lambda _: head + "</head>", html, count=1, flags=re.IGNORECASE)
     if not found:
-        raise Error("claude's HTML document has no </head>")
+        raise Error("Generated HTML document has no </head>")
     return html
 
 
-def generate_html(meta, transcript, model=None):
-    # Web lookups only, and no user settings or MCP: the transcript is untrusted
-    # and the user's CLAUDE.md shouldn't shape the report. The temp cwd keeps
-    # project context out too.
+def codex_command(model):
+    cmd = [
+        "codex", "exec", "--model", model or CODEX_MODEL,
+        "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
+        "--ignore-rules", "--sandbox", "read-only",
+        "-c", 'forced_login_method="chatgpt"',
+        "-c", 'model_reasoning_effort="medium"',
+        "-c", 'web_search="live"',
+        "-c", "project_doc_max_bytes=0",
+        "-c", f"developer_instructions={json.dumps(SYSTEM_PROMPT, ensure_ascii=False)}",
+    ]
+    for feature in DISABLED_FEATURES:
+        cmd.extend(["--disable", feature])
+    return [*cmd, "-"]
+
+
+def claude_command(model):
     cmd = [
         "claude", "-p",
         "--tools", WEB_TOOLS,
@@ -155,30 +175,48 @@ def generate_html(meta, transcript, model=None):
     ]
     if model:
         cmd += ["--model", model]
+    return cmd
+
+
+def generate_html(meta, transcript, model=None, provider="codex"):
+    # Keep untrusted transcripts separate from instructions and project context.
+    env = os.environ.copy()
+    if provider == "codex":
+        cmd = codex_command(model)
+        for key in ("CODEX_API_KEY", "OPENAI_API_KEY"):
+            env.pop(key, None)
+    elif provider == "claude":
+        cmd = claude_command(model)
+    else:
+        raise Error("Unknown report provider")
     with tempfile.TemporaryDirectory() as cwd:
         try:
             result = subprocess.run(
-                cmd, input=build_prompt(meta, transcript), cwd=cwd,
-                capture_output=True, text=True, timeout=CLAUDE_TIMEOUT,
+                cmd, input=build_prompt(meta, transcript), cwd=cwd, env=env,
+                capture_output=True, text=True, timeout=REPORT_TIMEOUT,
             )
+        except FileNotFoundError:
+            raise Error(f"{provider} CLI not found on PATH") from None
         except subprocess.TimeoutExpired:
-            raise Error(f"claude timed out after {CLAUDE_TIMEOUT}s")
+            raise Error(f"{provider} timed out after {REPORT_TIMEOUT}s") from None
     if result.returncode:
-        raise Error(f"claude failed: {(result.stderr or result.stdout).strip()[:500]}")
+        # CLI diagnostics can include the prompt or account details.
+        raise Error(f"{provider} failed (exit {result.returncode}). Check the CLI login and model.")
     return add_stylesheet(extract_html(result.stdout))
 
 
-def make_report(url, out_dir="reports", lang=None, cookies_from_browser=None, model=None, status=lambda s: None):
+def make_report(url, out_dir="reports", lang=None, cookies_from_browser=None, model=None,
+                status=lambda s: None, provider="codex"):
     """Fetch, summarise and save a report. Returns (path, metadata)."""
     status("fetching subtitles")
     meta, transcript = fetch(url, lang, True, cookies_from_browser)
     status("generating report")
-    html = generate_html(meta, transcript, model)
+    html = generate_html(meta, transcript, model, provider)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"{meta['id']}.html"
     path.write_text(html, encoding="utf-8")
-    meta = {**meta, "created": int(time.time())}
+    meta = {**meta, "provider": provider, "created": int(time.time())}
     # Keep the publish record so republishing updates the same page
     if (old := read_meta(path)) and "published" in old:
         meta["published"] = old["published"]
@@ -222,7 +260,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("url")
     p.add_argument("--lang", help="subtitle language (default: the video's original language)")
-    p.add_argument("--model", help="model passed to claude (default: the CLI's default)")
+    p.add_argument("--provider", choices=PROVIDERS, default="codex", help="report provider (default: codex)")
+    p.add_argument("--model", help=f"model override (default: {CODEX_MODEL} for Codex, CLI default for Claude)")
     p.add_argument("--out-dir", default="reports")
     p.add_argument("--cookies-from-browser", metavar="BROWSER", help="load cookies from a browser supported by yt-dlp")
     p.add_argument("--open", action="store_true", help="open the report in the default browser")
@@ -231,7 +270,7 @@ def main():
     try:
         path, _ = make_report(
             a.url, a.out_dir, a.lang, a.cookies_from_browser, a.model,
-            status=lambda s: print(f"{s}...", file=sys.stderr),
+            provider=a.provider, status=lambda s: print(f"{s}...", file=sys.stderr),
         )
     except Error as e:
         raise SystemExit(f"error: {e}")
